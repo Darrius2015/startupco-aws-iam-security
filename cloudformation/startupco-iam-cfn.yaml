@@ -1,0 +1,272 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  StartupCo IAM security setup (Cloud Engineering Academy Project 1, bonus challenge).
+  Creates 4 IAM groups, 10 IAM users, an MFA-enforcement policy, two S3 buckets
+  and least-privilege S3 policies. Console passwords and the account password
+  policy are NOT managed by this template (see README for the reasons).
+
+Parameters:
+  Prefix:
+    Type: String
+    Default: cfn
+    AllowedPattern: "^[a-z0-9-]{1,10}$"
+    ConstraintDescription: Lowercase letters, numbers and hyphens only, max 10 characters.
+    Description: >-
+      Added to the start of every resource name so this stack does not clash with
+      the resources created manually in the console (or by Terraform/CDK).
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # S3 buckets
+  # Account ID in the name keeps the bucket name globally unique.
+  # ---------------------------------------------------------------------------
+  AppAssetsBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      BucketName: !Sub "${Prefix}-startupco-app-assets-${AWS::AccountId}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  UserDataBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      BucketName: !Sub "${Prefix}-startupco-user-data-${AWS::AccountId}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  # ---------------------------------------------------------------------------
+  # Customer managed policies
+  # ---------------------------------------------------------------------------
+
+  # Based on the AWS IAM User Guide example "Allows MFA-authenticated IAM users to
+  # manage their own MFA device", plus iam:ChangePassword and
+  # iam:GetAccountPasswordPolicy so new users can complete the forced password
+  # reset before setting up MFA (documented trade-off).
+  # IMPORTANT: ${aws:username} must stay a literal IAM policy variable, so this
+  # document is deliberately NOT wrapped in !Sub.
+  EnforceMfaPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "${Prefix}-Enforce-MFA"
+      Description: Denies all actions except password and MFA self-management until the user signs in with MFA.
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowViewAccountInfo
+            Effect: Allow
+            Action:
+              - iam:GetAccountPasswordPolicy
+              - iam:ListVirtualMFADevices
+            Resource: "*"
+          - Sid: AllowManageOwnPasswords
+            Effect: Allow
+            Action:
+              - iam:ChangePassword
+              - iam:GetUser
+            Resource: "arn:aws:iam::*:user/${aws:username}"
+          - Sid: AllowManageOwnVirtualMFADevice
+            Effect: Allow
+            Action:
+              - iam:CreateVirtualMFADevice
+            Resource: "arn:aws:iam::*:mfa/*"
+          - Sid: AllowManageOwnUserMFA
+            Effect: Allow
+            Action:
+              - iam:DeactivateMFADevice
+              - iam:EnableMFADevice
+              - iam:GetUser
+              - iam:GetMFADevice
+              - iam:ListMFADevices
+              - iam:ResyncMFADevice
+            Resource: "arn:aws:iam::*:user/${aws:username}"
+          - Sid: DenyAllExceptListedIfNoMFA
+            Effect: Deny
+            NotAction:
+              - iam:CreateVirtualMFADevice
+              - iam:EnableMFADevice
+              - iam:GetUser
+              - iam:ListMFADevices
+              - iam:ListVirtualMFADevices
+              - iam:ResyncMFADevice
+              - sts:GetSessionToken
+              - iam:ChangePassword
+              - iam:GetAccountPasswordPolicy
+            Resource: "*"
+            Condition:
+              BoolIfExists:
+                aws:MultiFactorAuthPresent: "false"
+
+  # Based on the AWS IAM User Guide example "Allows read and write access to
+  # objects in an S3 Bucket, programmatically and in the console", scoped to
+  # the application assets bucket only.
+  DevelopersS3AppAssetsPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "${Prefix}-Developers-S3-AppAssets"
+      Description: Read and write access to objects in the application assets bucket only.
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: S3ConsoleAccess
+            Effect: Allow
+            Action:
+              - s3:GetAccountPublicAccessBlock
+              - s3:GetBucketAcl
+              - s3:GetBucketLocation
+              - s3:GetBucketPolicyStatus
+              - s3:GetBucketPublicAccessBlock
+              - s3:ListAccessPoints
+              - s3:ListAllMyBuckets
+            Resource: "*"
+          - Sid: ListObjectsInBucket
+            Effect: Allow
+            Action: s3:ListBucket
+            Resource: !GetAtt AppAssetsBucket.Arn
+          - Sid: AllObjectActions
+            Effect: Allow
+            Action: s3:*Object
+            Resource: !Sub "${AppAssetsBucket.Arn}/*"
+
+  # Same AWS example, object actions reduced to s3:GetObject (read only) and
+  # scoped to the user data bucket only.
+  AnalystsS3UserDataReadOnlyPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "${Prefix}-Analysts-S3-UserData-ReadOnly"
+      Description: Read-only access to objects in the user data bucket.
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: S3ConsoleAccess
+            Effect: Allow
+            Action:
+              - s3:GetAccountPublicAccessBlock
+              - s3:GetBucketAcl
+              - s3:GetBucketLocation
+              - s3:GetBucketPolicyStatus
+              - s3:GetBucketPublicAccessBlock
+              - s3:ListAccessPoints
+              - s3:ListAllMyBuckets
+            Resource: "*"
+          - Sid: ListObjectsInBucket
+            Effect: Allow
+            Action: s3:ListBucket
+            Resource: !GetAtt UserDataBucket.Arn
+          - Sid: ReadObjectsOnly
+            Effect: Allow
+            Action: s3:GetObject
+            Resource: !Sub "${UserDataBucket.Arn}/*"
+
+  # ---------------------------------------------------------------------------
+  # IAM groups (permissions are attached to groups, never directly to users)
+  # ---------------------------------------------------------------------------
+  DevelopersGroup:
+    Type: AWS::IAM::Group
+    Properties:
+      GroupName: !Sub "${Prefix}-Developers"
+      ManagedPolicyArns:
+        - !Ref EnforceMfaPolicy
+        - arn:aws:iam::aws:policy/AmazonEC2FullAccess
+        - arn:aws:iam::aws:policy/CloudWatchLogsReadOnlyAccess
+        - !Ref DevelopersS3AppAssetsPolicy
+
+  OperationsGroup:
+    Type: AWS::IAM::Group
+    Properties:
+      GroupName: !Sub "${Prefix}-Operations"
+      ManagedPolicyArns:
+        - !Ref EnforceMfaPolicy
+        - arn:aws:iam::aws:policy/AmazonEC2FullAccess
+        - arn:aws:iam::aws:policy/CloudWatchFullAccessV2
+        - arn:aws:iam::aws:policy/AmazonSSMFullAccess
+        - arn:aws:iam::aws:policy/AmazonRDSFullAccess
+
+  FinanceGroup:
+    Type: AWS::IAM::Group
+    Properties:
+      GroupName: !Sub "${Prefix}-Finance"
+      ManagedPolicyArns:
+        - !Ref EnforceMfaPolicy
+        - arn:aws:iam::aws:policy/job-function/Billing
+        - arn:aws:iam::aws:policy/job-function/ViewOnlyAccess
+
+  AnalystsGroup:
+    Type: AWS::IAM::Group
+    Properties:
+      GroupName: !Sub "${Prefix}-Analysts"
+      ManagedPolicyArns:
+        - !Ref EnforceMfaPolicy
+        - arn:aws:iam::aws:policy/AmazonRDSReadOnlyAccess
+        - !Ref AnalystsS3UserDataReadOnlyPolicy
+
+  # ---------------------------------------------------------------------------
+  # IAM users (no LoginProfile: console passwords are not stored in code)
+  # ---------------------------------------------------------------------------
+  Dev1:
+    Type: AWS::IAM::User
+    Properties:
+      UserName: !Sub "${Prefix}-Dev-1"
+      Groups: [!Ref DevelopersGroup]
+  Dev2:
+    Type: AWS::IAM::User
+    Properties:
+      UserName: !Sub "${Prefix}-Dev-2"
+      Groups: [!Ref DevelopersGroup]
+  Dev3:
+    Type: AWS::IAM::User
+    Properties:
+      UserName: !Sub "${Prefix}-Dev-3"
+      Groups: [!Ref DevelopersGroup]
+  Dev4:
+    Type: AWS::IAM::User
+    Properties:
+      UserName: !Sub "${Prefix}-Dev-4"
+      Groups: [!Ref DevelopersGroup]
+  Ops1:
+    Type: AWS::IAM::User
+    Properties:
+      UserName: !Sub "${Prefix}-Ops-1"
+      Groups: [!Ref OperationsGroup]
+  Ops2:
+    Type: AWS::IAM::User
+    Properties:
+      UserName: !Sub "${Prefix}-Ops-2"
+      Groups: [!Ref OperationsGroup]
+  Finance1:
+    Type: AWS::IAM::User
+    Properties:
+      UserName: !Sub "${Prefix}-Finance-1"
+      Groups: [!Ref FinanceGroup]
+  Analyst1:
+    Type: AWS::IAM::User
+    Properties:
+      UserName: !Sub "${Prefix}-Analyst-1"
+      Groups: [!Ref AnalystsGroup]
+  Analyst2:
+    Type: AWS::IAM::User
+    Properties:
+      UserName: !Sub "${Prefix}-Analyst-2"
+      Groups: [!Ref AnalystsGroup]
+  Analyst3:
+    Type: AWS::IAM::User
+    Properties:
+      UserName: !Sub "${Prefix}-Analyst-3"
+      Groups: [!Ref AnalystsGroup]
+
+Outputs:
+  AppAssetsBucketName:
+    Value: !Ref AppAssetsBucket
+  UserDataBucketName:
+    Value: !Ref UserDataBucket
+  Groups:
+    Value: !Join [", ", [!Ref DevelopersGroup, !Ref OperationsGroup, !Ref FinanceGroup, !Ref AnalystsGroup]]

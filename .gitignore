@@ -1,0 +1,17 @@
+# macOS
+.DS_Store
+
+# Terraform - never commit state or local working files (state can contain sensitive data)
+.terraform/
+*.tfstate
+*.tfstate.*
+crash.log
+*.tfvars
+
+# CDK / Python
+cdk.out/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
